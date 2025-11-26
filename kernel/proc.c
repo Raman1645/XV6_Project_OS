@@ -122,32 +122,42 @@ allocproc(void)
   return 0;
 
 found:
-  p->pid = allocpid();
+  p->pid = allocpid();   // MUST come before usyscall->pid
   p->state = USED;
 
-  // Allocate a trapframe page.
+  // Allocate trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
     release(&p->lock);
     return 0;
   }
 
-  // An empty user page table.
-  p->pagetable = proc_pagetable(p);
+  // NEW: allocate usyscall page
+  if((p->usyscall = (struct usyscall *)kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // Initialize contents of usyscall page
+  p->usyscall->pid = p->pid;
+
+  // Create an empty user page table.
+  p->pagetable = proc_pagetable(p);   // this will map USYSCALL too
   if(p->pagetable == 0){
     freeproc(p);
     release(&p->lock);
     return 0;
   }
 
-  // Set up new context to start executing at forkret,
-  // which returns to user space.
+  // Set up new context (same as before)
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
   return p;
 }
+
 
 // free a proc structure and the data hanging from it,
 // including user pages.
@@ -158,9 +168,17 @@ freeproc(struct proc *p)
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
+
+  // ⭐ NEW: free usyscall page
+  if(p->usyscall)
+    kfree((void*)p->usyscall);
+  p->usyscall = 0;
+  // ⭐ END NEW
+
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -170,6 +188,7 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->state = UNUSED;
 }
+
 
 // Create a user page table for a given process, with no user memory,
 // but with trampoline and trapframe pages.
@@ -184,17 +203,13 @@ proc_pagetable(struct proc *p)
     return 0;
 
   // map the trampoline code (for system call return)
-  // at the highest user virtual address.
-  // only the supervisor uses it, on the way
-  // to/from user space, so not PTE_U.
   if(mappages(pagetable, TRAMPOLINE, PGSIZE,
               (uint64)trampoline, PTE_R | PTE_X) < 0){
     uvmfree(pagetable, 0);
     return 0;
   }
 
-  // map the trapframe page just below the trampoline page, for
-  // trampoline.S.
+  // map the trapframe page just below the trampoline page
   if(mappages(pagetable, TRAPFRAME, PGSIZE,
               (uint64)(p->trapframe), PTE_R | PTE_W) < 0){
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
@@ -202,18 +217,40 @@ proc_pagetable(struct proc *p)
     return 0;
   }
 
+  // ADD THIS BLOCK FOR TASK 1(b) — USYSCALL PAGE
+  // map USYSCALL: user can READ but not write
+  if(mappages(pagetable, USYSCALL, PGSIZE,(uint64)(p->usyscall),PTE_R | PTE_U | PTE_V) < 0){
+    // undo previous mappings
+    uvmunmap(pagetable, TRAPFRAME, 1, 0);
+    uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+    uvmfree(pagetable, 0);
+    return 0;
+  }
+  //END OF ADDED BLOCK
+
   return pagetable;
 }
+
 
 // Free a process's page table, and free the
 // physical memory it refers to.
 void
 proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
+  // unmap trampoline (top of user VA)
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+
+  // unmap trapframe
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
-  uvmfree(pagetable, sz);
+
+  // ⭐ NEW: unmap the USYSCALL mapping we created in proc_pagetable
+  uvmunmap(pagetable, USYSCALL, 1, 0);
+  // NOTE: do_free = 0 because freeproc() already frees the kernel VA
+
+  // unmap all user pages [0, sz)
+  uvmfree(pagetable, sz); // this calls freewalk internally
 }
+
 
 // Set up first user process.
 void
